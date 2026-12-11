@@ -22,7 +22,14 @@ public class MovableInteractableObject : BaseInteractableObject
     private Rigidbody _rigidbody;
     private MaterialHighlighter highlighter;
 
+    private Transform _initialParent;
+    private Quaternion _initialLocalRotation;
     private Vector3 _initialLocalPos;
+    private Sequence _placementTween;
+    private Coroutine _fillWait;
+    private OilFilling _runningFill;
+    private bool _lockedForOil;
+    private bool _throwBeforeDocking;
     private bool _isPlaced;
     private bool _lastKinematic;
 
@@ -43,6 +50,8 @@ public class MovableInteractableObject : BaseInteractableObject
         interactable.selectEntered.AddListener(HandleSelectEntered);
         interactable.selectExited.AddListener(HandleSelectExited);
 
+        _initialParent = transform.parent;
+        _initialLocalRotation = transform.localRotation;
         _initialLocalPos = transform.localPosition;
         _lastKinematic = _rigidbody.isKinematic;
 
@@ -52,7 +61,8 @@ public class MovableInteractableObject : BaseInteractableObject
 
     private void HandleSelectEntered(SelectEnterEventArgs arg0)
     {
-        _collider.enabled = false;
+        // The held nozzle must still overlap the filling destination's trigger.
+        _collider.enabled = destination != null && destination.Filling != null;
 
         if(_isPlaced)
             return;
@@ -88,6 +98,16 @@ public class MovableInteractableObject : BaseInteractableObject
 
     public void ResetMovable()
     {
+        CancelPlacement();
+        if (_lockedForOil)
+        {
+            if (destination != null && destination.Filling != null)
+                destination.Filling.ResetFilling();
+
+            transform.SetParent(_initialParent);
+            transform.localRotation = _initialLocalRotation;
+        }
+        UnlockNozzle();
         _isPlaced = false;
         _rigidbody.isKinematic = _lastKinematic;
         transform.localPosition = _initialLocalPos;
@@ -96,6 +116,8 @@ public class MovableInteractableObject : BaseInteractableObject
 
     public void SetNewDestination(MovableObjectDestination destination)
     {
+        CancelPlacement();
+        UnlockNozzle();
         _isPlaced = false;
         this.destination = destination;
     }
@@ -103,6 +125,8 @@ public class MovableInteractableObject : BaseInteractableObject
     public override void Activate()
     {
         gameObject.SetActive(true);
+        CancelPlacement();
+        UnlockNozzle();
         _isPlaced = false;
         destination.Deactivate();
         interactable.enabled = true;
@@ -145,7 +169,33 @@ public class MovableInteractableObject : BaseInteractableObject
                 return;
         }
 
+        OilFilling filling = targetDestination.Filling;
+        if (targetDestination != destination &&
+            (filling != null || (destination != null && destination.Filling != null)))
+            return;
+
+        if (filling != null)
+        {
+            if (!interactable.isSelected || filling.IsFilling)
+                return;
+
+            if (!filling.isActiveAndEnabled || filling.transform.IsChildOf(targetDestination.transform))
+            {
+                Debug.LogWarning("Assign Oil Filling to an active object outside the destination marker.", targetDestination);
+                return;
+            }
+        }
+
         _isPlaced = true;
+        if (filling != null)
+        {
+            _lockedForOil = true;
+            _throwBeforeDocking = interactable.throwOnDetach;
+            interactable.throwOnDetach = false;
+            // Disabling the XR interactable unregisters it and releases all selectors.
+            interactable.enabled = false;
+            _collider.enabled = false;
+        }
 
         if(highlighter != null)
             highlighter.Deactivate();
@@ -154,18 +204,86 @@ public class MovableInteractableObject : BaseInteractableObject
 
         _rigidbody.isKinematic = true;
 
-        UpdatePos(other.transform);
+        UpdatePos(other.transform, filling);
     }
 
-    private void UpdatePos(Transform target)
+    private void UpdatePos(Transform target, OilFilling filling)
     {
-        transform.DOMove(target.position, .5f);
-        transform.DORotateQuaternion(target.rotation, .5f)
-            .OnKill(() =>
+        _placementTween = DOTween.Sequence();
+        _placementTween.Append(transform.DOMove(target.position, .5f));
+        _placementTween.Join(transform.DORotateQuaternion(target.rotation, .5f));
+        _placementTween.OnComplete(() =>
+        {
+            _placementTween = null;
+            if (setDestinationsParent)
+                transform.SetParent(target.parent);
+
+            if (_lockedForOil && filling == null)
             {
-                if(setDestinationsParent)
-                    transform.SetParent(target.parent);
+                Activate();
+                return;
+            }
+
+            if (filling == null || filling.IsFilled)
+            {
                 onInteract?.Invoke(this);
-            });
+                return;
+            }
+
+            filling.StartFilling();
+            if (!filling.IsFilling)
+            {
+                Debug.LogWarning("Oil filling could not start. Check the filling controller.", this);
+                Activate();
+                return;
+            }
+
+            _runningFill = filling;
+            _fillWait = StartCoroutine(WaitForFilling(filling));
+        });
+    }
+
+    private IEnumerator WaitForFilling(OilFilling filling)
+    {
+        while (filling != null && filling.IsFilling)
+            yield return null;
+
+        _fillWait = null;
+        _runningFill = null;
+        if (filling != null && filling.IsFilled)
+            onInteract?.Invoke(this);
+        else
+            Activate();
+    }
+
+    private void UnlockNozzle()
+    {
+        if (!_lockedForOil)
+            return;
+
+        _lockedForOil = false;
+        interactable.throwOnDetach = _throwBeforeDocking;
+        interactable.enabled = enabled;
+        _collider.enabled = enabled;
+    }
+
+    private void CancelPlacement()
+    {
+        _placementTween?.Kill(false);
+        _placementTween = null;
+        if (_fillWait != null)
+        {
+            StopCoroutine(_fillWait);
+            _fillWait = null;
+        }
+        if (_runningFill != null && _runningFill.IsFilling)
+            _runningFill.ResetFilling();
+
+        _runningFill = null;
+    }
+
+    private void OnDisable()
+    {
+        CancelPlacement();
     }
 }

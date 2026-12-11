@@ -11,6 +11,10 @@ public class MovableObjectDestination :
     [SerializeField, Min(0.1f)] 
     private float blinkInterval = 0.6f;
     
+    [Tooltip("Optional filling controller on an object that stays active when this destination is hidden.")]
+    [SerializeField] private OilFilling oilFilling;
+    public OilFilling Filling => oilFilling;
+
     private Collider _collider;
     private MeshRenderer[] _renderers;
 
